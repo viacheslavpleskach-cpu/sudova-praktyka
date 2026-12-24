@@ -50,7 +50,7 @@ except ImportError:
     fcntl = None
     import msvcrt
 
-VERSION = '4.9.1'
+VERSION = '4.10.0'
 AUTHOR = os.environ.get('AVTOR_FAILIV', '')
 UA = f'edrsr.py/{VERSION} (+https://github.com/viacheslavpleskach-cpu/sudova-praktyka)'
 SVIZHIST_H = 12
@@ -1114,6 +1114,68 @@ JOINS = """LEFT JOIN courts c ON c.court_code = d.court_code LEFT JOIN forms f O
            LEFT JOIN kinds k ON k.justice_kind = d.justice_kind LEFT JOIN cats ct ON ct.category_code = d.category_code"""
 
 
+NEVIDKRYTI_ROB_DNIV = 1
+
+
+def robochykh_dniv(vid, do):
+    import datetime as dt
+    a, b = dt.date.fromisoformat(vid), dt.date.fromisoformat(do)
+    return sum((a + dt.timedelta(days=i)).weekday() < 5 for i in range(1, (b - a).days + 1))
+
+
+def ostannia_publikatsiia(con, d):
+    if 'date_publ' not in year_cols(d):
+        return ''
+    return con.execute(f"SELECT max(substr(date_publ,1,10)) FROM read_parquet('{d}/documents.parquet') "
+                       f"WHERE substr(date_publ,1,10) <= '{kyiv_now():%Y-%m-%d}'").fetchone()[0] or ''
+
+
+VIDKLADENI_KATEHORII = ('40467', '40473')
+
+
+def vidkladeno_na_rik(rows, cols):
+    ki, ri = cols.index('category_code'), cols.index('receipt_date')
+    n = kyiv_now()
+    mezha_ = f'{n.year - 1}-{n:%m-%d}'
+    return sum((r[ki] or '') in VIDKLADENI_KATEHORII and (r[ri] or '') > mezha_ for r in rows)
+
+
+def tekst_vidkladenykh(n):
+    return (f'; з них {n} — ухвали про обшук чи негласні слідчі (розшукові) дії, що надійшли менш як рік тому: доступ відкладено на рік '
+            '(ч. 4 ст. 4 Закону «Про доступ до судових рішень»; за категорією в даних)') if n else ''
+
+
+def podil_status0(vyl, cols, ostanni):
+    ri, pi, yi, ki = (cols.index(c) for c in ('receipt_date', 'date_publ', 'archive_year', 'category_code'))
+    vidomi, vylucheni, nevidkryti = {}, [], []
+    for r in vyl:
+        nove = False
+        if r[ri] and r[ri] == r[pi] and (r[ki] or '') not in VIDKLADENI_KATEHORII:
+            y = str(r[yi])
+            if y not in vidomi:
+                o = ostanni.get(y, '')
+                vidomi[y] = (o() if callable(o) else o) or ''
+            try:
+                nove = r[ri] <= vidomi[y] and robochykh_dniv(r[ri], vidomi[y]) <= NEVIDKRYTI_ROB_DNIV
+            except ValueError:
+                pass
+        (nevidkryti if nove else vylucheni).append(r)
+    return vylucheni, nevidkryti
+
+
+def nevidkryti_pidsumok(nevidkryti, cols):
+    if not nevidkryti:
+        return None
+    d = sorted(r[cols.index('receipt_date')] for r in nevidkryti)
+    return {'dokumentiv': len(nevidkryti), 'nadiishly': [d[0], d[-1]]}
+
+
+def tekst_nevidkrytykh(n):
+    d1, d2 = ('.'.join(reversed(x.split('-'))) for x in n['nadiishly'])
+    return (f"{n['dokumentiv']} документів (status 0), що надійшли {d1 if d1 == d2 else d1 + '–' + d2}, імовірно, ще не відкрито: "
+            'це останні дні даних, реєстр зазвичай відкриває документ наступного робочого дня')
+
+
 def write_tsv(path, cols, rows):
     if 'web_url' in cols and 'doc_url' in cols:
         wi = cols.index('web_url')
@@ -1574,12 +1636,14 @@ def cmd_meta(a):
             ix_zbii(ch, e)
             ix_roky = {y: c for y, c in ix_roky.items() if c is not ch}
     prefetch([y for y in years if y not in ix_roky], a.local)
+    ostanni = {}
     vsi_pib = set()
     for y in years:
         ch = ix_roky.get(y)
         if ch:
             files, d = ix_paths[ch['chastyna']]
             used.append((y, ix_label(ch, y)))
+            ostanni[str(y)] = ch.get('novi_do') or max(ch.get('novi_dni') or [''])
             if y == years[-1] or not parts:
                 load_dicts(con, d)
             if not files:
@@ -1593,6 +1657,7 @@ def cmd_meta(a):
                 load_dicts(con, d)
             P = f"read_parquet('{d}/documents.parquet')"
             zm = zminni_roku(d)
+            ostanni[str(y)] = lambda d=d: ostannia_publikatsiia(con, d)
         w = []
         if court_codes: w.append('court_code IN (' + ','.join(sq(c) for c in court_codes) + ')')
         if a.kind: w.append('justice_kind IN (' + ','.join(sq(k.strip()) for k in a.kind.split(',')) + ')')
@@ -1638,12 +1703,17 @@ def cmd_meta(a):
     nevidomi_kody(con, a, cols, rows, court_codes)
     write_tsv(a.out, cols, rows)
     log(f'Відібрано {len(rows)} документів за {time.time() - t:.1f} с → {a.out}')
-    if vyl:
+    vylucheni, nevidkryti = podil_status0(vyl, cols, ostanni)
+    nv, vr = nevidkryti_pidsumok(nevidkryti, cols), vidkladeno_na_rik(vylucheni, cols)
+    if nv:
+        uvaga(tekst_nevidkrytykh(nv) + ('; тексту немає' if a.include_removed else
+                                        '; у результат не включено, перелік — з --include-removed'))
+    if vylucheni:
         if a.include_removed:
-            log(f'  з них вилучено з доступу (status 0, тексту немає): {len(vyl)}')
+            log(f'  з них без загального доступу (status 0, тексту немає): {len(vylucheni)}' + tekst_vidkladenykh(vr))
         else:
-            uvaga(f'ще {len(vyl)} документів за цими умовами вилучено з доступу (status 0) — у результат не включено; '
-                  f'перелік — з --include-removed')
+            uvaga(f'ще {len(vylucheni)} документів за цими умовами — без загального доступу (status 0: у даних є лише реквізити, тексту '
+                  'немає) — у результат не включено; перелік — з --include-removed' + tekst_vidkladenykh(vr))
     namesakes = []
     for t_ in bez_zbihu_pib(a.judge, vsi_pib):
         uvaga(t_ + '. Перевірте написання; якщо це та сама особа, додайте цей запис до --judge через «;»')
@@ -1679,7 +1749,7 @@ def cmd_meta(a):
         namesakes = [{'zapys': v, 'dokumentiv': n, 'zbig': NAZVY_RIVNIV.get(riv[v], '')}
                      for v, n in sorted(cnt.items(), key=lambda x: -x[1])]
     write_sources(a.out, used)
-    write_pidsumok(a.out, 'meta', used, dokumentiv=len(rows), vylucheno_status0=len(vyl),
+    write_pidsumok(a.out, 'meta', used, dokumentiv=len(rows), vylucheno_status0=len(vyl), imovirno_ne_vidkryti=nv, vidkladeno_na_rik=vr,
                    vylucheno_vkliucheno=bool(a.include_removed), roky=[years[0], years[-1]],
                    suddia_zapysy=namesakes)
     return a.out
@@ -1766,6 +1836,7 @@ def cmd_doc(a):
               'візьміть реєстраційний номер із заголовка сторінки («Ухвала № …») або звірте справу, суд і дату')
     con = duckdb.connect()
     found, used, left = [], [], set(ids)
+    ostanni = {}
     cols = None
     if strogyi() and (a.years or a.local or SVIZHE):
         sys.exit('--dzherelo indeks несумісне з --years, --svizhe чи --local у doc: вони означають пошук у річних архівах')
@@ -1802,6 +1873,7 @@ def cmd_doc(a):
             left -= {r[0] for r in rows}
             for y in sorted({r[cols.index('archive_year')] for r in rows}):
                 used.append((y, ix_label(ch, int(y))))
+                ostanni[str(y)] = ch.get('novi_do') or max(ch.get('novi_dni') or [''])
             log(f"[індекс, {ch['chastyna']}] знайдено {len(rows)}")
     vidomi, years = [], []
     if strogyi():
@@ -1837,6 +1909,7 @@ def cmd_doc(a):
         d, src = year_dir(y, a.local)
         used.append((y, src))
         load_dicts(con, d)
+        ostanni[str(y)] = lambda d=d: ostannia_publikatsiia(con, d)
         P = f"read_parquet('{d}/documents.parquet')"
         lst = ','.join(sq(i) for i in left)
         rows = con.execute(f"SELECT {SELECT_OUT} FROM (SELECT *{zminni_roku(d)}, '{y}' AS archive_year FROM {P} "
@@ -1855,13 +1928,18 @@ def cmd_doc(a):
     write_tsv(a.out, cols, found)
     log(f'Знайдено {len(found)} з {len(ids)} → {a.out}' + (f'; не знайдено: {", ".join(sorted(left))}' if left else ''))
     vyl = [r for r in found if r[cols.index('status')] == '0']
-    if vyl:
-        uvaga(f'{len(vyl)} із знайдених документів вилучено з доступу (status 0) — тексту немає')
+    vylucheni, nevidkryti = podil_status0(vyl, cols, ostanni)
+    nv, vr = nevidkryti_pidsumok(nevidkryti, cols), vidkladeno_na_rik(vylucheni, cols)
+    if nv:
+        uvaga(tekst_nevidkrytykh(nv) + '; тексту немає')
+    if vylucheni:
+        uvaga(f'{len(vylucheni)} із знайдених документів — без загального доступу (status 0), тексту немає' + tekst_vidkladenykh(vr))
     write_sources(a.out, used)
     if left and not strogyi():
         mezha('ne_znaideno', {'doc_id': sorted(left, key=int), 'perevireni_roky_arkhiviv': perevireni_roky,
                               'indeks': 'перевірено' if (not a.years and not a.local and indeks()) else 'не використано'})
-    write_pidsumok(a.out, 'doc', used, dokumentiv=len(found), ne_znaideno=sorted(left), vylucheno_status0=len(vyl))
+    write_pidsumok(a.out, 'doc', used, dokumentiv=len(found), ne_znaideno=sorted(left), vylucheno_status0=len(vyl),
+                   imovirno_ne_vidkryti=nv, vidkladeno_na_rik=vr)
 
 
 def cmd_nove(a):
@@ -1896,7 +1974,7 @@ def cmd_nove(a):
             ix_mozhna = False
     elif strogyi():
         sys.exit('--dzherelo indeks: поточна частина індексу недоступна чи застаріла — перевірку зупинено')
-    nepokryti = {}
+    nepokryti, ost_rokiv = {}, {}
     if ix_mozhna:
         for nazva in ('potochna', 'arkhiv'):
             ch = ix['meta']['chastyny'].get(nazva)
@@ -1944,6 +2022,7 @@ def cmd_nove(a):
                 continue
             ix_uspadkuvaty(ch)
             ostannii = ch.get('novi_do') or max(ch.get('novi_dni') or [''])
+            ost_rokiv.update({str(y): ostannii for y in ch['roky']})
             if name == 'potochna':
                 pokryto_do = ostannii or None
             elif ostannii and ostannii < do:
@@ -1971,6 +2050,7 @@ def cmd_nove(a):
                          f"WHERE substr(date_publ,1,10) >= '{vid}'")
             used.append((yy, src))
             ostanni.append(con.execute(f"SELECT max(substr(date_publ,1,10)) FROM read_parquet('{d}/documents.parquet')").fetchone()[0] or '')
+            ost_rokiv[str(yy)] = ostanni[-1]
         pokryto_do = max(ostanni) or None
         uvaga(f'без індексу перевірено лише архіви {y - 1}–{y} років; повторно оприлюднені документи давніших років не враховано')
         prymitky.append(f'повторно оприлюднені документи років до {y - 1} не перевірялися')
@@ -2020,8 +2100,12 @@ def cmd_nove(a):
     nevidomi_kody(con, a, cols, rows, court_codes)
     write_tsv(a.out, cols, rows)
     log(f'Оприлюднено з {vid}: {len(rows)} документів за {time.time() - t:.1f} с → {a.out}')
-    if vyl and not a.include_removed:
-        uvaga(f'ще {len(vyl)} документів за цими умовами вилучено з доступу (status 0) — у результат не включено')
+    vylucheni, nevidkryti = podil_status0(vyl, cols, ost_rokiv)
+    nv, vr = nevidkryti_pidsumok(nevidkryti, cols), vidkladeno_na_rik(vylucheni, cols)
+    if nv:
+        uvaga(tekst_nevidkrytykh(nv) + ('; тексту немає' if a.include_removed else '; у результат не включено'))
+    if vylucheni and not a.include_removed:
+        uvaga(f'ще {len(vylucheni)} документів за цими умовами — без загального доступу (status 0) — у результат не включено' + tekst_vidkladenykh(vr))
     write_sources(a.out, used)
     pid_do = min(pokryto_do, do) if pokryto_do else None
     if nepokryti:
@@ -2045,7 +2129,7 @@ def cmd_nove(a):
     for pr in prymitky:
         tekst += f' Примітка: {pr}.'
     log('Підсумок: ' + tekst)
-    write_pidsumok(a.out, 'nove', used, dokumentiv=len(rows), vylucheno_status0=len(vyl), oprylyudneno_z=vid,
+    write_pidsumok(a.out, 'nove', used, dokumentiv=len(rows), vylucheno_status0=len(vyl), imovirno_ne_vidkryti=nv, vidkladeno_na_rik=vr, oprylyudneno_z=vid,
                    oprylyudneno_do=do, suddia_zapysy=judge_hits, pidtverdzheno_do=pid_do, nastupnyi_vid=nepidtv[0] if nepidtv else
                    (dt.date.fromisoformat(do) + dt.timedelta(days=1)).isoformat(), pidsumok_tekst=tekst)
 
@@ -2311,7 +2395,7 @@ def cmd_texts(a):
     zapysaty_publikatsii(a.dir, pub)
     uvaga_publikatsii(pub, a.dir)
     if bez_url:
-        uvaga(f'{len(bez_url)} документів вибірки без посилання на текст (переважно вилучені, status 0) — текстів немає')
+        uvaga(f'{len(bez_url)} документів вибірки без посилання на текст (переважно без загального доступу, status 0) — текстів немає')
     balans = gotovi + (n - len(fails)) + len(fails) == len(rows)
     onovyty_pidsumok(a.inp + '.pidsumok.json', teksty={
         'odynytsia': 'документ (doc_id)', 'vhid': len(vsi), 'z_posylanniam': len(rows), 'bez_posylannia': len(bez_url),
@@ -2626,7 +2710,7 @@ def xlsx_report(rows, path, sources=None, dirpath=None):
         extra = {'_zatrymka': (d2 - d1).days if d1 and d2 else None}
         if dirpath:
             ok = r['doc_id'] in dijsni
-            extra['_tekst'] = nep.get(r['doc_id']) or ('є' if ok else 'немає (не завантажено або вилучено)')
+            extra['_tekst'] = nep.get(r['doc_id']) or ('є' if ok else 'немає (не завантажено або немає загального доступу)')
             v = pub.get(r['doc_id'])
             extra['_publ'] = NAZVY_PUBLIKATSII[v['publikatsiia']] if v else ''
             extra['_motyvy'] = NAZVY_PRYDATNOSTI[v['prydatnist_motyvy']] if v else 'ні (тексту немає)'
@@ -2825,6 +2909,115 @@ def cmd_all(a):
     cmd_report(a)
 
 
+ZHURNAL_IX = os.environ.get('EDRSR_ZHURNAL', 'https://raw.githubusercontent.com/viacheslavpleskach-cpu/edrsr-indeks/main/zhurnal_meta.json')
+POIAVA_COLS = ('doc_id', 'cause_num', 'court_name', 'judge', 'judgment_form', 'adjudication_date', 'receipt_date', 'date_publ', 'status',
+               'poiava', 'poiava_vid', 'poiava_do', 'status_poiavy', 'vidkryto_vid', 'vidkryto_do', 'zakryto_vid', 'zakryto_do',
+               'znyk_vid', 'znyk_do', 'web_url')
+
+
+def zhurnal_teka():
+    import hashlib
+    src = ZHURNAL_IX
+    if os.path.isdir(src):
+        src = os.path.join(src, 'zhurnal_meta.json')
+    try:
+        if os.path.isfile(src):
+            meta, base = json.load(open(src, encoding='utf-8')), os.path.dirname(os.path.abspath(src))
+        else:
+            meta, base = json.loads(http_get(src, 30)), None
+        if meta.get('format') != 1:
+            raise ValueError(f"невідомий формат {meta.get('format')} — оновіть edrsr.py")
+        info = meta['files']['podii.parquet']
+        d = os.path.join(CACHE, 'zhurnal', meta['tag'])
+        p = os.path.join(d, 'podii.parquet')
+        if not kesh_tsilyi(p, info['bytes'], info['sha256']):
+            os.makedirs(d, exist_ok=True)
+            tmp = f'{p}.{os.getpid()}'
+            with open(tmp, 'wb') as f:
+                f.write(open(os.path.join(base, meta['tag'], 'podii.parquet'), 'rb').read() if base else
+                        http_get(f"https://github.com/{meta['repo']}/releases/download/{meta['tag']}/podii.parquet", 600))
+            if hashlib.sha256(open(tmp, 'rb').read()).hexdigest() != info['sha256']:
+                os.remove(tmp)
+                raise ValueError('podii.parquet: sha256 не збігається')
+            os.replace(tmp, p)
+        _ = meta['bazovyi']['zibrano'], meta['ostannii']['novi_do'], meta['zrizy']
+        return meta, p
+    except Exception as e:
+        sys.exit(f'Журнал появи записів недоступний ({str(e)[:150]}). Без нього точної дати появи немає: найближча — дата надходження (receipt_date).')
+
+
+def poiava_riadok(r, podii, meta, zrizy):
+    def mezhi(n):
+        x = zrizy[n]
+        return x['poperednii'].replace('T', ' '), x['zibrano'].replace('T', ' ')
+    o = dict.fromkeys(POIAVA_COLS, '')
+    o.update({k: r.get(k) or '' for k in POIAVA_COLS if k in r})
+    podii = sorted(podii)
+    for n, p in podii:
+        if p in (2, 3, 4):
+            o[{2: 'vidkryto', 3: 'zakryto', 4: 'znyk'}[p] + '_vid'], o[{2: 'vidkryto', 3: 'zakryto', 4: 'znyk'}[p] + '_do'] = mezhi(n)
+    baz, ost = meta['bazovyi'], meta['ostannii']
+    if podii and podii[0][1] in (0, 1):
+        o['poiava'] = 'зафіксовано'
+        o['poiava_vid'], o['poiava_do'] = mezhi(podii[0][0])
+        o['status_poiavy'] = str(podii[0][1])
+    elif podii or (r.get('receipt_date') or '') <= baz['novi_do'] and int(r.get('archive_year') or 0) >= baz['roky'][0]:
+        o['poiava'] = f"до початку журналу ({baz['zibrano'][:10]})"
+    elif int(r.get('archive_year') or 0) < baz['roky'][0]:
+        o['poiava'] = f"рік не охоплено журналом (з {baz['roky'][0]})"
+    else:
+        o['poiava'] = f"у журналі ще немає (останній зріз {ost['zibrano'].replace('T', ' ')})"
+    return o
+
+
+def cmd_poiava(a):
+    zadano = [x for x in (a.id, a.case, a.inp) if x]
+    if len(zadano) != 1:
+        sys.exit('poiava: задайте одне з --id, --case або --in')
+    meta, p = zhurnal_teka()
+    if a.inp:
+        rows, used = read_tsv(a.inp), []
+    else:
+        vyb = a.out + '.vybirka.tsv'
+        ns = argparse.Namespace(**{**vars(a), 'out': vyb, 'include_removed': True})
+        if a.id:
+            cmd_doc(ns)
+        else:
+            for k in ('court', 'court_name', 'judge', 'judge_like', 'kind', 'form', 'instance', 'cat', 'case_file', 'date_from', 'date_to'):
+                setattr(ns, k, None)
+            cmd_meta(ns)
+        rows = read_tsv(vyb)
+        with open(vyb + '.pidsumok.json', encoding='utf-8') as f:
+            used = list(json.load(f)['dzherela'].items())
+        prybraty(vyb, vyb + '.pidsumok.json', vyb + '.dzherela.txt')
+    con, za = need('duckdb').connect(), {}
+    ids = [r['doc_id'] for r in rows]
+    for i in range(0, len(ids), 5000):
+        for d, n, x in con.execute(f"SELECT doc_id, zriz, podiia FROM read_parquet('{p}') WHERE doc_id IN ({','.join(ids[i:i + 5000])})").fetchall():
+            za.setdefault(str(d), []).append((n, x))
+    zrizy = {z['n']: z for z in meta['zrizy']}
+    out = [poiava_riadok(r, za.get(r['doc_id'], []), meta, zrizy) for r in rows]
+    write_tsv(a.out, list(POIAVA_COLS), [[o[c] for c in POIAVA_COLS] for o in out])
+    baz, ost = meta['bazovyi'], meta['ostannii']
+    zaf = sum(o['poiava'] == 'зафіксовано' for o in out)
+    log(f"Документів {len(out)}: появу зафіксовано {zaf}, відкриття — {sum(bool(o['vidkryto_do']) for o in out)}, закриття — "
+        f"{sum(bool(o['zakryto_do']) for o in out)} → {a.out}")
+    uvaga(f"журнал ведеться з {baz['zibrano'].replace('T', ' ')} (дані до {baz['novi_do']}), останній зріз — {ost['zibrano'].replace('T', ' ')} "
+          f"(дані до {ost['novi_do']}); подія сталася між двома зрізами, названими в рядку: це дата в наборі відкритих даних ДСА, а не "
+          'час на сайті реєстру')
+    zib = ((_IX or {}).get('meta', {}).get('chastyny', {}).get('potochna') or {}).get('zibrano', '')
+    if zib > ost['zibrano']:
+        uvaga(f"журнал відстає від індексу (збірка {zib.replace('T', ' ')}): події після останнього зрізу в ньому ще не враховано")
+    if zaf < len(out):
+        uvaga(f'для {len(out) - zaf} документів дати появи в журналі немає (причина — колонка poiava); найближча — дата надходження')
+    if ost['roky'][0] > baz['roky'][0]:
+        uvaga(f"журнал тепер стежить за роками надходження {ost['roky'][0]}–{ost['roky'][-1]}; пізніші зміни статусу документів "
+              'давніших років не фіксуються')
+    write_sources(a.out, used)
+    write_pidsumok(a.out, 'poiava', used, dokumentiv=len(out), zafiksovano=zaf,
+                   zhurnal={'tag': meta['tag'], 'bazovyi': baz, 'ostannii': ost})
+
+
 def _dni(d1, d2):
     import datetime as dt
     try:
@@ -2953,8 +3146,12 @@ def cmd_zatrymka(a):
         pid_sud = {}
         uvaga(f'підсумок вибірки суду {a.out}.pidsumok.json непридатний ({str(e)[:60]}) — джерела не перенесено')
     vyl_sud = pid_sud.get('vylucheno_status0')
-    if vyl_sud:
-        uvaga(f'{vyl_sud} документів суду за цими умовами вилучено з доступу (status 0) — у показники не увійшли')
+    nv_sud = pid_sud.get('imovirno_ne_vidkryti') or None
+    if nv_sud:
+        uvaga(tekst_nevidkrytykh(nv_sud) + '; у показники не увійшли')
+    vyl_bez_nv = (vyl_sud or 0) - (nv_sud['dokumentiv'] if nv_sud else 0)
+    if vyl_bez_nv > 0:
+        uvaga(f'{vyl_bez_nv} документів суду за цими умовами — без загального доступу (status 0) — у показники не увійшли')
     if not (getattr(a, 'kind', None) or getattr(a, 'form', None)):
         uvaga('показники охоплюють усі види судочинства й форми рішень разом: для порівняння судді з іншими суддями '
               'дивіться аркуш «За видом і формою» або задайте --kind і --form')
@@ -3068,7 +3265,7 @@ def cmd_zatrymka(a):
                    (f'менше {a.min_dok} документів' if malo else ''),
                    zapysy_pib=sorted(svoi), nepovni_zapysy_pib=nepovni,
                    identyfikatsiia='неоднозначна' if tsia_neodnoznachna else 'однозначна', vyklucheno_bez_daty=len(nezvazh),
-                   vylucheno_status0=vyl_sud, mezha_danykh=mezha_d, nepovni_misiatsi=nepovni_mis, za_vydom_i_formoiu=za_vydom,
+                   vylucheno_status0=vyl_sud, imovirno_ne_vidkryti=nv_sud, mezha_danykh=mezha_d, nepovni_misiatsi=nepovni_mis, za_vydom_i_formoiu=za_vydom,
                    vybirka_sudu=a.out)
     return tsv
 
@@ -3235,7 +3432,7 @@ def cmd_erdr(a):
         uvaga(f'{len(zamina)} пар номерів в одному документі різняться однією цифрою (можлива описка заміною) — обидва '
               f'номери лишаються, текст не виправлено; перелік → {fo}')
     if bez:
-        uvaga(f'для {bez} документів немає тексту в {a.dir} (не завантажено або вилучено) — не перевірено')
+        uvaga(f'для {bez} документів немає тексту в {a.dir} (не завантажено або немає загального доступу) — не перевірено')
     uvaga('пов\'язані провадження знайдено лише в межах вибірки (--in); справи інших судів чи періодів — окремою '
           'вибіркою (meta) і texts')
     write_pidsumok(a.out, 'erdr', [], dokumentiv=len(rows), z_nomerom=len(za_doc), bez_tekstu=bez,
@@ -3468,7 +3665,7 @@ def cmd_erdr_ix(a):
     elif any('bez_adresy' in x for x in k_):
         bez_adr = sum(x.get('bez_adresy', 0) for x in k_)
         if bez_adr:
-            uvaga(f'у покажчику ЄРДР {bez_adr} документів не вилучено з доступу, але в метаданих немає адреси тексту — їхні '
+            uvaga(f'у покажчику ЄРДР {bez_adr} документів мають загальний доступ, але в метаданих немає адреси тексту — їхні '
                   f'номери ЄРДР не охоплено')
     else:
         bez_adr = None
@@ -3488,18 +3685,18 @@ def cmd_erdr_ix(a):
     mezha('pokazhchyk_erdr', {'reliz': meta.get('tag'), 'zibrano': meta.get('zibrano'), 'perevireno': perev,
                               'ne_zavantazheno': ne_zav, 'nemaie_failu_404': bez_failu,
                               'vylucheno': vyl, 'bez_adresy_tekstu': bez_adr if bez_adr is not None else
-                              'невідомо (у старій схемі входять у «вилучено»)',
+                              'невідомо (у старій схемі входять у «vylucheno»)',
                               'neprydatnyi_tekst': neprydatni if neprydatni is not None else 'невідомо (бракує даних за окремі або всі роки)',
                               'z_tekstom_bez_nomera': bez_nomera if bez_nomera is not None else 'невідомо (бракує даних за окремі або всі роки)',
                               'sudy': list(meta.get('sudy', {})), 'roky': meta.get('roky'), 'zminy_pislia_zboru': zminy,
                               'chastkovi_pokaznyky': mixed, 'kilkist_za_rokamy': by_year,
                               'ne_v_metadanykh': meta.get('ne_v_metadanykh')})
     uvaga(f"покажчик ЄРДР охоплює лише суди: {sudy}; {meta['vyd']}; ухвалені {meta['roky'][0]}–{meta['roky'][-1]} рр.; "
-          f"лише документи з текстом (вилучені з доступу — ні); збірка {meta['zibrano'].replace('T', ' ')} "
+          f"лише документи з текстом (без загального доступу, status 0, — ні); збірка {meta['zibrano'].replace('T', ' ')} "
           f"(реліз {meta['tag']}). Справи інших судів — вибіркою meta, texts і erdr --in")
     if not rows:
         uvaga('збігів у покажчику ЄРДР не виявлено. Це не означає, що рішень із цим номером немає: покажчик охоплює лише '
-              'названі суди, роки й документи з текстом (без вилучених з доступу й тих, що не завантажилися); інші суди — '
+              'названі суди, роки й документи з текстом (без тих, що не мають загального доступу чи не завантажилися); інші суди — '
               'вибіркою meta → texts → erdr --in, окремі акти — пошуком на сайті реєстру')
     write_pidsumok(a.out, 'erdr', [], dzherelo=f"покажчик ЄРДР {meta['tag']} (збірка {meta['zibrano']})",
                    nomery=nomery_17, z_spravy=sorted(z_spravy), dokumentiv=len(rows), imovirnykh=len(imov),
@@ -3557,7 +3754,7 @@ def main():
                                            'або список, по номеру в рядку')
         p.add_argument('--from', dest='date_from', help='дата ухвалення від, РРРР-ММ-ДД')
         p.add_argument('--to', dest='date_to', help='дата ухвалення до, РРРР-ММ-ДД')
-        p.add_argument('--include-removed', action='store_true', help='включити документи зі status=0 (вилучені, без тексту)')
+        p.add_argument('--include-removed', action='store_true', help='включити документи зі status=0 (без загального доступу: лише реквізити, без тексту)')
 
     m = sp.add_parser('meta'); filters(m); m.add_argument('--out', required=True)
     zt = sp.add_parser('zatrymka', help='дні від ухвалення до надходження до реєстру: суддя на тлі суду'); filters(zt)
@@ -3584,6 +3781,10 @@ def main():
     d.add_argument('--id', required=True, help='doc_id або посилання через кому')
     d.add_argument('--years', help='роки надходження, якщо відомі (інакше — від поточного назад)')
     d.add_argument('--out', default='doc.tsv')
+    pv = sp.add_parser('poiava', help="коли рядок з'явився в наборі ЄДРСР і коли документ отримав загальний доступ (журнал зрізів)"); common_src(pv)
+    pv.add_argument('--id', help='doc_id або посилання через кому'); pv.add_argument('--case', help='номер(и) справи через кому')
+    pv.add_argument('--in', dest='inp', help='готова вибірка (meta --include-removed, doc, nove)')
+    pv.add_argument('--years', help='роки надходження (для --id чи --case)'); pv.add_argument('--out', required=True)
     t = sp.add_parser('texts')
     t.add_argument('--in', dest='inp', required=True); t.add_argument('--dir', required=True)
     t.add_argument('--threads', type=int, default=16)
@@ -3610,7 +3811,7 @@ def main():
     if getattr(a, 'source', None):
         log('УВАГА: --source застарів і ігнорується; джерело задає --dzherelo (або --local).')
     {'check': cmd_check, 'courts': cmd_courts, 'meta': cmd_meta, 'doc': cmd_doc, 'nove': cmd_nove, 'texts': cmd_texts,
-     'grep': cmd_grep, 'report': cmd_report, 'all': cmd_all, 'zatrymka': cmd_zatrymka, 'erdr': cmd_erdr}[a.cmd](a)
+     'grep': cmd_grep, 'report': cmd_report, 'all': cmd_all, 'zatrymka': cmd_zatrymka, 'erdr': cmd_erdr, 'poiava': cmd_poiava}[a.cmd](a)
 
 
 def _pereviryty_versiiu():
