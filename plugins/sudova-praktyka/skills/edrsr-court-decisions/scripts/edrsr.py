@@ -50,7 +50,7 @@ except ImportError:
     fcntl = None
     import msvcrt
 
-VERSION = '4.10.0'
+VERSION = '4.10.1'
 AUTHOR = os.environ.get('AVTOR_FAILIV', '')
 UA = f'edrsr.py/{VERSION} (+https://github.com/viacheslavpleskach-cpu/sudova-praktyka)'
 SVIZHIST_H = 12
@@ -1176,6 +1176,25 @@ def tekst_nevidkrytykh(n):
             'це останні дні даних, реєстр зазвичай відкриває документ наступного робочого дня')
 
 
+NADSYLANNIA_ROB_DNIV = 5
+SVIZHI_DANI_DNIV = 14
+
+
+def ostannii_den_nepovnyi(rik, ostannia, date_to):
+    import datetime as dt
+    try:
+        vid = dt.date.fromisoformat(ostannia or '')
+        if str(vid.year) != str(rik) or (kyiv_now().date() - vid).days > SVIZHI_DANI_DNIV:
+            return None
+        if date_to and date_to < ostannia and robochykh_dniv(date_to, ostannia) > NADSYLANNIA_ROB_DNIV:
+            return None
+    except ValueError:
+        return None
+    while vid.weekday() > 4:
+        vid -= dt.timedelta(days=1)
+    return [vid.isoformat(), ostannia]
+
+
 def write_tsv(path, cols, rows):
     if 'web_url' in cols and 'doc_url' in cols:
         wi = cols.index('web_url')
@@ -1714,6 +1733,13 @@ def cmd_meta(a):
         else:
             uvaga(f'ще {len(vylucheni)} документів за цими умовами — без загального доступу (status 0: у даних є лише реквізити, тексту '
                   'немає) — у результат не включено; перелік — з --include-removed' + tekst_vidkladenykh(vr))
+    o = ostanni.get(str(years[-1]), '')
+    nepovnyi = ostannii_den_nepovnyi(years[-1], o() if callable(o) else o, a.date_to)
+    if nepovnyi:
+        d1, d2 = ('.'.join(reversed(x.split('-'))) for x in nepovnyi)
+        uvaga(f"за останній день даних ({d1 if d1 == d2 else d1 + '–' + d2}) у наборі ще можуть з'явитися документи: частина рядків "
+              'потрапляє до нього на добу пізніше. Немає документа за цей день — не доказ, що його не надіслано; повторити запит '
+              'наступного робочого дня')
     namesakes = []
     for t_ in bez_zbihu_pib(a.judge, vsi_pib):
         uvaga(t_ + '. Перевірте написання; якщо це та сама особа, додайте цей запис до --judge через «;»')
@@ -1750,7 +1776,7 @@ def cmd_meta(a):
                      for v, n in sorted(cnt.items(), key=lambda x: -x[1])]
     write_sources(a.out, used)
     write_pidsumok(a.out, 'meta', used, dokumentiv=len(rows), vylucheno_status0=len(vyl), imovirno_ne_vidkryti=nv, vidkladeno_na_rik=vr,
-                   vylucheno_vkliucheno=bool(a.include_removed), roky=[years[0], years[-1]],
+                   vylucheno_vkliucheno=bool(a.include_removed), roky=[years[0], years[-1]], ostannii_den_nepovnyi=nepovnyi,
                    suddia_zapysy=namesakes)
     return a.out
 
