@@ -51,7 +51,7 @@ except ImportError:
     fcntl = None
     import msvcrt
 
-VERSION = '4.12.0'
+VERSION = '4.12.1'
 AUTHOR = os.environ.get('AVTOR_FAILIV', '')
 UA = f'edrsr.py/{VERSION} (+https://github.com/viacheslavpleskach-cpu/sudova-praktyka)'
 SVIZHIST_H = 12
@@ -215,6 +215,10 @@ def cmd_check(a):
     sys.exit(2)
 
 
+class NaboruNemaie(LookupError):
+    pass
+
+
 def portal_pkg(year, quick=False):
     def get(u):
         for att in range(1 if quick else 2):
@@ -230,13 +234,13 @@ def portal_pkg(year, quick=False):
     for p in sorted(get(API + f'package_search?q={q}&rows=20')['results'], key=lambda p: p['metadata_modified'], reverse=True):
         if any(r['name'] == f'edrsr_data_{year}.zip' for r in p['resources']):
             return p
-    raise LookupError(f'На data.gov.ua не знайдено набору ЄДРСР за {year} рік')
+    raise NaboruNemaie(f'На data.gov.ua не знайдено набору ЄДРСР за {year} рік')
 
 
 def dsa_page_no(year):
     if year in DSA:
         return DSA[year]
-    pomylka = None
+    pomylka, torik = None, False
     try:
         data = urllib.parse.urlencode({'sEcho': 1, 'iColumns': 4, 'iDisplayStart': 0, 'iDisplayLength': 1000, 'iSortCol_0': 3,
                                        'sSortDir_0': 'desc', 'q_ver': 'arbitr', 'date': '~', 'sSearch': '', 'court': ''}).encode()
@@ -248,6 +252,7 @@ def dsa_page_no(year):
                 for m in [re.search(r'oddata/(\d+)', r[4])] if m]
         if hits:
             return max(hits)
+        torik = any(re.match(rf'Єдиний державний реєстр судових рішень за ({year - 1}|{year - 2}) рік\.', r[0]) for r in rows)
     except Exception as e:
         pomylka = str(e)[:100]
     try:
@@ -256,7 +261,8 @@ def dsa_page_no(year):
             return int(m.group(1))
     except Exception:
         pass
-    raise LookupError(f'На сайті ДСА не знайдено набору ЄДРСР за {year} рік (каталог: {DSA_HOST}/dsa/inshe/oddata/'
+    raise (NaboruNemaie if torik else LookupError)(
+                      f'На сайті ДСА не знайдено набору ЄДРСР за {year} рік (каталог: {DSA_HOST}/dsa/inshe/oddata/'
                       + (f'; каталог не відповів: {pomylka}' if pomylka else '') + ')')
 
 
@@ -286,7 +292,7 @@ def dsa_resource(year):
     files = {k: v for f in pas.get('Файли', []) for k, v in f.items()}
     url = files.get(f'edrsr_data_{year}.zip') or next((v for k, v in files.items() if k.endswith('.zip')), None)
     if not url:
-        raise LookupError(f'У паспорті набору ДСА {n} немає архіву за {year} рік')
+        raise NaboruNemaie(f'У паспорті набору ДСА {n} немає архіву за {year} рік')
     h = urllib.request.urlopen(urllib.request.Request(url, method='HEAD', headers={'User-Agent': UA}),
                                timeout=60, context=ssl_ctx()).headers
     size = int(h.get('Content-Length') or 0)
@@ -587,6 +593,66 @@ def _year_dir(year, local=None):
         return d, f'локальний кеш ({cached[:40]}); data.gov.ua і сайт ДСА недоступні під час запуску'
     sys.exit(f'[{year}] Джерела недоступні ({why}) і кешу немає. Запустіть «check»; варіанти — у його виводі '
                  f'(зокрема --local з архівом edrsr_data_{year}.zip).')
+
+
+_NEMAIE = {}
+
+
+def naboru_shche_nemaie(year, ix=None):
+    if year != this_year():
+        return False
+    if strogyi():
+        return any(year in (ch.get('nemaie_naboru') or []) for ch in (ix or {'meta': {'chastyny': {}}})['meta']['chastyny'].values())
+    if year in _NEMAIE:
+        return _NEMAIE[year]
+    if cached_stamp(os.path.join(CACHE, f'x{year}')):
+        return False
+    znak = os.path.join(CACHE, f'nemaie_naboru_{year}_{SOURCE}.json')
+    try:
+        with open(znak, encoding='utf-8') as f:
+            svizhyi = 0 <= time.time() - json.load(f)['ts'] <= PEREVIRKA_H * 3600
+    except Exception:
+        svizhyi = False
+    if svizhyi and not SVIZHE:
+        _NEMAIE[year] = True
+        return True
+    nemaie = True
+    if SOURCE != 'portal':
+        try:
+            dsa_resource(year)
+            nemaie = False
+        except NaboruNemaie:
+            pass
+        except Exception:
+            nemaie = False
+    if nemaie and SOURCE != 'dsa':
+        try:
+            portal_pkg(year, quick=True)
+            nemaie = False
+        except NaboruNemaie:
+            pass
+        except Exception:
+            nemaie = SOURCE != 'portal'
+    _NEMAIE[year] = nemaie
+    if nemaie:
+        try:
+            os.makedirs(CACHE, exist_ok=True)
+            with open(znak, 'w', encoding='utf-8') as f:
+                json.dump({'ts': time.time()}, f)
+        except OSError:
+            pass
+    return nemaie
+
+
+def roky_z_naborom(years, local=None, ix=None):
+    y = this_year()
+    if local or y not in years or (ix and any(y in ch['roky'] for ch in ix['meta']['chastyny'].values())) \
+            or not naboru_shche_nemaie(y, ix):
+        return years
+    uvaga(f"набору ЄДРСР за {y} рік у відкритих даних ще немає (ДСА створює його в перші дні січня) — документів, що надійшли до "
+          f"реєстру у {y} році, не перевірено; повторити запит, коли набір з'явиться")
+    mezha('nemaie_naboru', [y])
+    return [x for x in years if x != y]
 
 
 def rd(d, f):
@@ -910,7 +976,7 @@ def courts_z_indeksu(a, con):
 
 
 def courts_z_arkhivu(a, con, duckdb):
-    year = a.year or this_year()
+    year = a.year or roky_z_naborom([this_year() - 1, this_year()], a.local)[-1]
     d, src = year_dir(year, a.local)
     load_dicts(con, d)
     idx = os.path.join(CACHE, f'prefiksy_{year}.tsv')
@@ -1622,6 +1688,9 @@ def cmd_meta(a):
     if strogyi() and not mozhna_ix:
         sys.exit('--dzherelo indeks: цей запит індекс не обслуговує (потрібні точні номери справ, --court чи --court-name; '
                  'без --local) — перевірку зупинено; без --dzherelo indeks скрипт візьме річні архіви')
+    years = roky_z_naborom(years, a.local, indeks() if mozhna_ix else None)
+    if not years:
+        sys.exit('Запитано лише рік, за який набору ЄДРСР ще немає, — перевіряти нічого')
     ix_roky = {y: ch for y in years if mozhna_ix and (ch := ix_chastyna_roku(y))}
     if a.court_name:
         dirs = ix_dicts_dir() if ix_roky else []
@@ -1927,6 +1996,8 @@ def cmd_doc(a):
                 for y in ([max(nyzhchi, key=lambda y: m[y][1])] if nyzhchi else []) + ([min(vyshchi, key=lambda y: m[y][0])] if vyshchi else []):
                     if y not in years:
                         years.append(y)
+    years = roky_z_naborom(years, a.local)
+    vidomi = [y for y in vidomi if y in years]
     prefetch(years[:ZAVANTAZH_PARALEL] if not a.years else years, a.local)
     perevireni_roky = []
     for y in years:
@@ -2064,13 +2135,17 @@ def cmd_nove(a):
             used.append((name, f"індекс метаданих ({name}, збірка {ch['zibrano'].replace('T', ' ')}), роки "
                                f"{ch['roky'][0]}–{ch['roky'][-1]}, дні оприлюднення "
                                + (f'{dni[0]} – {dni[-1]}' if dni else 'немає')))
+        for y in ix['meta']['chastyny']['potochna'].get('nemaie_naboru') or []:
+            uvaga(f'на час збірки індексу набору ЄДРСР за {y} рік ще не було — документів, що надійшли до реєстру у {y} році, не перевірено')
+            mezha('nemaie_naboru', [y])
         if 'arkhiv' in ix['meta']['chastyny']:
             log('Примітка: документи років архівної частини — за станом її збірки (оновлюється щотижня).')
     else:
         y = this_year()
-        prefetch([y - 1, y], a.local)
+        roky = roky_z_naborom([y - 1, y], a.local)
+        prefetch(roky, a.local)
         ostanni = []
-        for yy in (y - 1, y):
+        for yy in roky:
             d, src = year_dir(yy, a.local)
             load_dicts(con, d)
             parts.append(f"SELECT *{zminni_roku(d)}, '{yy}' AS archive_year FROM read_parquet('{d}/documents.parquet') "
@@ -2079,7 +2154,7 @@ def cmd_nove(a):
             ostanni.append(con.execute(f"SELECT max(substr(date_publ,1,10)) FROM read_parquet('{d}/documents.parquet')").fetchone()[0] or '')
             ost_rokiv[str(yy)] = ostanni[-1]
         pokryto_do = max(ostanni) or None
-        uvaga(f'без індексу перевірено лише архіви {y - 1}–{y} років; повторно оприлюднені документи давніших років не враховано')
+        uvaga(f'без індексу перевірено лише архіви {"–".join(map(str, roky))} років; повторно оприлюднені документи давніших років не враховано')
         prymitky.append(f'повторно оприлюднені документи років до {y - 1} не перевірялися')
     court_codes = [c.strip().zfill(4) for c in a.court.split(',') if c.strip()] if a.court else []
     if a.court_name:
